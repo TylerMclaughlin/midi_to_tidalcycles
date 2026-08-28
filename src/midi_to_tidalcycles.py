@@ -28,8 +28,9 @@ def midinote_to_scale_degree(midi_note, scale_list, z = 12):
     return scale_degree
 
 def assert_end_of_track(midi_pattern):
-    last_event = midi_pattern[-1][-1]
-    assert type(last_event) == midi.events.EndOfTrackEvent
+    for track in midi_pattern:
+        last_event = track[-1]
+        assert type(last_event) == midi.events.EndOfTrackEvent
 
 def get_event_type(event):
     if type(event) == midi.events.NoteOnEvent:
@@ -41,16 +42,40 @@ def get_event_type(event):
             event_type = 'note_off_event'
     elif (type(event) == midi.events.NoteOffEvent):
         event_type = 'note_off_event'
+    elif (type(event) == midi.events.EndOfTrackEvent):
+        event_type = 'end_of_track_event'
     else:
         event_type = 'unknown'
     return event_type
+
+
+def merge_tracks_chronologically(midi_pattern):
+    """
+    Flatten every track in a (possibly multi-track) MIDI pattern into a
+    single chronological list of (absolute_tick, event) pairs.
+
+    Previously, every function in this module only ever read
+    midi_pattern[-1] (the last track), silently discarding every other
+    track in multi-track files -- e.g. a file with separate left-hand
+    and right-hand piano tracks would only ever convert one hand.
+    """
+    merged = []
+    for track in midi_pattern:
+        cum_ticks = 0
+        for event in track:
+            cum_ticks += event.tick
+            if get_event_type(event) == 'end_of_track_event':
+                continue
+            merged.append((cum_ticks, event))
+    merged.sort(key=lambda pair: pair[0])
+    return merged
 
 
 def infer_polyphony(midi_pattern):
     assert_end_of_track(midi_pattern)
     n_adjacent_on_events = 0
     inferred_polyphony = 0
-    for index, event in enumerate(midi_pattern[-1]):
+    for cum_ticks, event in merge_tracks_chronologically(midi_pattern):
         event_type = get_event_type(event)
         if event_type == 'note_on_event': # starting note on 
             n_adjacent_on_events += 1
@@ -64,11 +89,9 @@ def midi_to_array(filename, quanta_per_qn = 4, velocity_on = False, legato_on = 
     pattern = midi.read_midifile(filename)
 
     ticks_per_quanta = pattern.resolution/quanta_per_qn  # = ticks per quarter note * quarter note per quanta
-    last_event = pattern[-1][-1]
-    assert type(last_event) == midi.events.EndOfTrackEvent
-    cum_ticks = 0
-    for index, event in enumerate(pattern[-1]):
-        cum_ticks += event.tick
+    assert_end_of_track(pattern)
+    merged_events = merge_tracks_chronologically(pattern)
+    cum_ticks = merged_events[-1][0] if merged_events else 0
     ticks_per_beat = pattern.resolution*4
     pretail_total_beats = cum_ticks/float(ticks_per_beat)
     total_beats = int(np.ceil(pretail_total_beats))
@@ -86,13 +109,11 @@ def midi_to_array(filename, quanta_per_qn = 4, velocity_on = False, legato_on = 
     if legato_on:
         legato_vector = np.zeros((n_quanta, polyphony))
         currently_active_notes = {} 
-    cum_ticks = 0
     voice = -1 
-    for event in pattern[-1]:
+    for cum_ticks, event in merged_events:
         event_type = get_event_type(event)
         if print_events or debug:
             print(event)
-        cum_ticks += event.tick
         if event_type == 'note_on_event': 
             voice += 1
             quanta_index = int(cum_ticks/ticks_per_quanta)
@@ -101,25 +122,51 @@ def midi_to_array(filename, quanta_per_qn = 4, velocity_on = False, legato_on = 
                 print(voice)
                 print("quanta number ", end = "")
                 print(quanta_index)
+            if note_vector[quanta_index,voice] != 0:
+                # Two notes landed on the same (quanta, voice) cell --
+                # e.g. the quantization grid used upstream is coarser
+                # than this tool's --resolution, or a very dense/fast
+                # passage exceeds the inferred polyphony's voice count.
+                # Without this check the earlier note is silently lost.
+                print(f"warning: note at pitch {event.pitch} overwrote "
+                      f"pitch {int(note_vector[quanta_index,voice])} at "
+                      f"quanta {quanta_index}, voice {voice} -- "
+                      f"consider a higher --resolution or a matching "
+                      f"quantization grid upstream")
             note_vector[quanta_index,voice] = event.pitch
             if legato_on: 
-                currently_active_notes[event.pitch] = [quanta_index, voice]
+                # a dict of lists, not a single value: two overlapping
+                # notes of the *same pitch* (e.g. doubled between two
+                # merged tracks) would otherwise silently clobber each
+                # other and cause a KeyError on the second note-off.
+                currently_active_notes.setdefault(event.pitch, []).append([quanta_index, voice])
             if velocity_on:
                 velocity_vector[quanta_index,voice] = event.velocity
         elif (event_type == 'note_off_event') & (legato_on):
             quanta_note_off_index = int(cum_ticks/ticks_per_quanta)
-            note_length = quanta_note_off_index - currently_active_notes[event.pitch][0]
-            legato_vector[currently_active_notes[event.pitch][0],currently_active_notes[event.pitch][1]] = note_length
-            del currently_active_notes[event.pitch]
+            pending = currently_active_notes.get(event.pitch)
+            if pending:
+                onset_quanta, onset_voice = pending.pop(0)
+                note_length = quanta_note_off_index - onset_quanta
+                legato_vector[onset_quanta, onset_voice] = note_length
+                if not pending:
+                    del currently_active_notes[event.pitch]
             voice = -1 #-= 1 
-        else: # end of track
-            # turn all notes off
-            quanta_note_off_index = int(cum_ticks/ticks_per_quanta)
-            if legato_on:
-                for key in currently_active_notes.keys():
-                    note_length = quanta_note_off_index - currently_active_notes[key][0]
-                    legato_vector[currently_active_notes[key],voice] = note_length
+        elif event_type == 'note_off_event':
             voice = -1
+        # any other event type (tempo, time signature, control change,
+        # program change, etc.) is intentionally ignored here. This used
+        # to be an `else` branch that treated *any* non-note event as
+        # "end of track" and force-closed every currently active note's
+        # legato value early -- so a mid-piece tempo or CC message would
+        # spuriously cut every held note short.
+    # close out any notes still active at the true end of the merged stream
+    if legato_on and currently_active_notes:
+        final_quanta_index = int(cum_ticks/ticks_per_quanta)
+        for key, pending in currently_active_notes.items():
+            for onset_quanta, onset_voice in pending:
+                note_length = final_quanta_index - onset_quanta
+                legato_vector[onset_quanta, onset_voice] = note_length
     if not legato_on and velocity_on:
         return note_vector, velocity_vector
 
